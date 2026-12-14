@@ -13,7 +13,7 @@ import { ensureToken } from "@/lib/selfcheckin/service";
 
 type Result = { ok: boolean; message: string };
 
-async function asAdmin(run: (actor: Awaited<ReturnType<typeof requireRole>>) => Promise<Result>): Promise<Result> {
+async function asAdmin<R extends Result>(run: (actor: Awaited<ReturnType<typeof requireRole>>) => Promise<R>): Promise<R | Result> {
   try {
     return await run(await requireRole("admin"));
   } catch (error) {
@@ -95,11 +95,30 @@ export async function draftUsualRemindersAction(meetingId: string): Promise<Resu
   });
 }
 
-export async function saveReminderAction(id: string, draft: unknown): Promise<Result> {
+/** What can happen next to a reminder whose approval a save just took away. */
+export type Reapprove = {
+  /** Whether it can still be approved for a 9 am run. */
+  approve: boolean;
+  /** Late or too late for the 9 am run, when it is. */
+  note: string | null;
+  /** Who it would reach if sent now ("Said yes (12 people)"); null when it can't be sent now. */
+  sendNowTo: string | null;
+};
+
+export async function saveReminderAction(id: string, draft: unknown): Promise<Result & { reapprove?: Reapprove }> {
   return asAdmin(async (actor) => {
     const r = await reminders.saveReminder(actor, String(id), draft);
     if (r.ok) refresh();
-    return r;
+    if (!r.unapproved) return { ok: r.ok, message: r.message };
+    // Saving took its approval away. Checked now, not when the page loaded, so a save just past 9 am offers sending now.
+    const row = await reminders.getReminder(String(id));
+    if (!row) return { ok: r.ok, message: r.message };
+    const timing = reminders.timingFor(row);
+    return {
+      ok: true,
+      message: "Saved.",
+      reapprove: { approve: !timing?.tooLate, note: timing?.note ?? null, sendNowTo: await reminders.sendNowTo(row) },
+    };
   });
 }
 
@@ -122,8 +141,13 @@ export async function unapproveReminderAction(id: string): Promise<Result> {
   });
 }
 
-export async function sendReminderNowAction(id: string): Promise<Result> {
+/** Sends a reminder now. From the editor, the draft on screen is saved first, so what's sent is what was reviewed. */
+export async function sendReminderNowAction(id: string, draft?: unknown): Promise<Result> {
   return asAdmin(async (actor) => {
+    if (draft !== undefined) {
+      const saved = await reminders.saveReminder(actor, String(id), draft);
+      if (!saved.ok) return saved;
+    }
     const r = await reminders.sendReminderNow(actor, String(id));
     refresh();
     return r;

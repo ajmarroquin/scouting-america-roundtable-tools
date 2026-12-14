@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Combobox } from "@/components/ui/combobox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -52,8 +53,10 @@ import { meetingDateLabel } from "@/lib/attendance/year";
 import {
   approveReminderAction,
   meetingLinkAction,
+  type Reapprove,
   refreshUnsubscribesAction,
   saveReminderAction,
+  sendReminderNowAction,
   sendAnnouncementAction,
   sendTestAction,
   unapproveReminderAction,
@@ -69,6 +72,8 @@ export type ReminderInfo = {
   error: string | null;
   /** Set when it isn't simply going on its day: late (next 9 am run) or too late to send. */
   timing?: { note: string; tooLate: boolean } | null;
+  /** Who it would reach if sent now: from its day until the meeting starts; null otherwise. */
+  sendNowTo?: string | null;
 };
 import { WhoIsIn } from "./who-is-in";
 
@@ -532,7 +537,10 @@ export function Unsubscribes({ count }: { count: number }) {
   );
 }
 
-/** Save and approve, instead of sending now. Only an approved reminder goes out, at 9 am on its day. */
+/**
+ * Save and approve, instead of sending now. Only an approved reminder goes out
+ * at 9 am on its day; from its day until the meeting starts, it can also be sent now.
+ */
 function ReminderControls({
   reminder,
   draft,
@@ -553,32 +561,52 @@ function ReminderControls({
   onTest: () => void;
 }) {
   const sent = reminder.status === "sent";
+  // Set when a save just took its approval away: what can happen next, checked at save time.
+  const [reapprove, setReapprove] = useState<Reapprove | null>(null);
+  const [confirmingSend, setConfirmingSend] = useState(false);
   const run = (action: () => Promise<{ ok: boolean; message: string }>) =>
     start(async () => {
       const r = await action();
       if (r.ok) toast.success(r.message);
       else toast.error(r.message);
     });
+  const save = () =>
+    start(async () => {
+      const r = await saveReminderAction(reminder.id, draft);
+      if (!r.ok) toast.error(r.message);
+      else if ("reapprove" in r && r.reapprove) setReapprove(r.reapprove);
+      else toast.success(r.message);
+    });
+  const approve = () => {
+    setReapprove(null);
+    run(() => approveReminderAction(reminder.id, draft));
+  };
+  const sendNow = () => {
+    setReapprove(null);
+    setConfirmingSend(false);
+    run(() => sendReminderNowAction(reminder.id, draft));
+  };
+  const tooLate = !!reminder.timing?.tooLate;
   return (
     <div className="flex flex-col gap-2">
       <p className="text-sm" role="status">
         {reminder.status === "approved" &&
-          `Approved by ${reminder.approvedByName ?? "an admin"}. It goes out ${reminder.sendLabel} at 9 am${audienceLabel ? ` to ${audienceLabel}` : ""}. Saving a change makes it a draft again.`}
+          `Approved by ${reminder.approvedByName ?? "an admin"}. It goes out ${reminder.sendLabel} at 9 am${audienceLabel ? ` to ${audienceLabel}` : ""}. Saving a change takes the approval away until you approve it again.`}
         {reminder.status === "draft" && `Draft. It won't send unless it's approved. Once approved, it goes out ${reminder.sendLabel} at 9 am.`}
         {reminder.status === "failed" && <span className="text-destructive">Didn&apos;t send: {reminder.error}</span>}
         {sent && "Sent."}
       </p>
       {!sent && reminder.timing && (
-        <p className={reminder.timing.tooLate ? "text-sm text-destructive" : "text-sm text-amber-700 dark:text-amber-400"} role="alert">
+        <p className={tooLate && !reminder.sendNowTo ? "text-sm text-destructive" : "text-sm text-amber-700 dark:text-amber-400"} role="alert">
           {reminder.timing.note}
         </p>
       )}
-      {!sent && (
+      {!sent && !confirmingSend && (
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" disabled={pending || !ready} onClick={onTest}>
             Send me a test
           </Button>
-          <Button variant="outline" disabled={pending || !ready} onClick={() => run(() => saveReminderAction(reminder.id, draft))}>
+          <Button variant="outline" disabled={pending || !ready} onClick={save}>
             Save
           </Button>
           {reminder.status === "approved" ? (
@@ -586,16 +614,71 @@ function ReminderControls({
               Undo approval
             </Button>
           ) : (
+            !tooLate && (
+              <Button disabled={pending || !ready || unfinished} onClick={approve}>
+                Approve to send {reminder.sendLabel}
+              </Button>
+            )
+          )}
+          {reminder.sendNowTo && (
             <Button
-              disabled={pending || !ready || unfinished || !!reminder.timing?.tooLate}
-              onClick={() => run(() => approveReminderAction(reminder.id, draft))}
+              variant={tooLate && reminder.status !== "approved" ? "default" : "outline"}
+              disabled={pending || !ready || unfinished}
+              onClick={() => setConfirmingSend(true)}
             >
-              Approve to send {reminder.sendLabel}
+              <SendIcon /> Send now
             </Button>
           )}
         </div>
       )}
-      {unfinished && !sent && <p className="text-xs text-muted-foreground">Fill in the flagged spots before approving.</p>}
+      {!sent && confirmingSend && reminder.sendNowTo && (
+        <div className="flex flex-col gap-2" role="alert">
+          <p className="text-sm">
+            Send it now to {reminder.sendNowTo}? It goes right away and can&apos;t be called back
+            {reminder.status === "approved" ? ", and it won't go again at 9 am" : ""}. Replies come to you.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="destructive" disabled={pending} onClick={sendNow}>
+              {pending ? "Sending…" : "Yes, send it now"}
+            </Button>
+            <Button variant="ghost" disabled={pending} onClick={() => setConfirmingSend(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      {unfinished && !sent && <p className="text-xs text-muted-foreground">Fill in the flagged spots before approving or sending.</p>}
+      <Dialog open={!!reapprove} onOpenChange={(open) => !open && setReapprove(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Update saved. Approve it again?</DialogTitle>
+            <DialogDescription>
+              Changing an approved reminder takes its approval away, so what sends is exactly what was approved. It won&apos;t go out until
+              you approve it again.
+            </DialogDescription>
+          </DialogHeader>
+          {reapprove?.note && <p className="text-sm text-amber-700 dark:text-amber-400">{reapprove.note}</p>}
+          {reapprove && !reapprove.approve && !reapprove.sendNowTo && (
+            <p className="text-sm text-destructive">It can&apos;t be approved or sent now.</p>
+          )}
+          {unfinished && <p className="text-sm text-muted-foreground">Fill in the flagged spots first.</p>}
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setReapprove(null)}>
+              Leave it as a draft
+            </Button>
+            {reapprove?.sendNowTo && (
+              <Button variant={reapprove.approve ? "outline" : "default"} disabled={pending || unfinished} onClick={sendNow}>
+                <SendIcon /> Send now to {reapprove.sendNowTo}
+              </Button>
+            )}
+            {reapprove?.approve && (
+              <Button disabled={pending || unfinished} onClick={approve}>
+                Approve to send {reminder.sendLabel} at 9 am
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
