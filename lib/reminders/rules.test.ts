@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { draftWarnings } from "@/lib/announcements/editor";
-import { isDue, reminderDraft, reminderTiming, sendDay } from "./rules";
+import { isDue, reminderDraft, reminderTiming, sendDay, sendNowBlock } from "./rules";
 
 const meeting = { id: "8f4c0b8e-7a43-4d64-9c3e-2b1e7f1d9a10", date: "2026-11-19", startTime: "19:00:00", format: "hybrid", place: "St. Mark's Hall", title: "Recharter", joinUrl: "https://example.org/zoom", link: "https://example.org/m/abc" };
 
@@ -42,6 +42,20 @@ describe("reminders", () => {
     expect(reminderTiming("week_before", held, "2026-11-17", 10)).toEqual({ note: expect.stringContaining("less than two days"), tooLate: true });
     expect(reminderTiming("day_of", held, "2026-11-19", 8)).toBeNull();
     expect(reminderTiming("day_of", held, "2026-11-19", 13)).toEqual({ note: expect.stringContaining("meeting day has passed"), tooLate: true });
+  });
+
+  it("can be sent by hand from their day until the meeting starts", () => {
+    const held = { date: "2026-11-19", status: "held" };
+    // The day-of: any time on the day, before 9 am or after, until it starts.
+    expect(sendNowBlock("day_of", held, "2026-11-19", false)).toBeNull();
+    expect(sendNowBlock("day_of", held, "2026-11-19", true)).toContain("has started");
+    expect(sendNowBlock("day_of", held, "2026-11-18", false)).toContain("hasn't come yet");
+    expect(sendNowBlock("day_of", held, "2026-11-20", false)).toContain("has started");
+    // The week-before: from its day on, even once it's too late for the 9 am run.
+    expect(sendNowBlock("week_before", held, "2026-11-11", false)).toContain("hasn't come yet");
+    expect(sendNowBlock("week_before", held, "2026-11-12", false)).toBeNull();
+    expect(sendNowBlock("week_before", held, "2026-11-18", false)).toBeNull();
+    expect(sendNowBlock("day_of", { ...held, status: "cancelled" }, "2026-11-19", false)).toContain("isn't on");
   });
 
   it("start from drafts filled in from the meeting, with nothing left to fill", () => {

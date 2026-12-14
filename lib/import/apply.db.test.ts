@@ -997,7 +997,7 @@ describe.skipIf(!local)("import against Postgres", () => {
     expect(await rem.approveReminder(actor, tooLate.id)).toMatchObject({ ok: false, message: expect.stringContaining("Too late") });
   });
 
-  it("sends a reminder that didn't go, now, as the admin who asks", async () => {
+  it("sends a reminder now, as the admin who asks, from its day until the meeting starts", async () => {
     const att = await import("@/lib/attendance/mutations");
     const rem = await import("@/lib/reminders/service");
     const sent: Record<string, string>[] = [];
@@ -1013,13 +1013,14 @@ describe.skipIf(!local)("import against Postgres", () => {
       },
       sendTest: async () => {},
     };
-    const made = await att.createMeeting(actor, { date: "2027-02-10", startTime: "19:00", endTime: "20:30", title: "", format: "in_person", status: "held", notes: "", place: "", joinUrl: "" });
+    // Today is Feb 1: the week-before for Feb 8 is due today, the day-of isn't.
+    const made = await att.createMeeting(actor, { date: "2027-02-08", startTime: "19:00", endTime: "20:30", title: "", format: "in_person", status: "held", notes: "", place: "", joinUrl: "" });
     await rem.draftUsual(actor, made.id!, "https://rt.example.org");
-    const week = (await rem.remindersFor(made.id!)).find((r) => r.kind === "week_before")!;
-    // Only one that failed.
-    expect(await rem.sendReminderNow(actor, week.id, mailer)).toMatchObject({ ok: false, message: expect.stringContaining("didn't send") });
-    await db.update(schema.reminder).set({ status: "failed", error: "earlier failure" }).where(eq(schema.reminder.id, week.id));
-    // Still failing: back to failed, with the new reason.
+    const drafted = await rem.remindersFor(made.id!);
+    const week = drafted.find((r) => r.kind === "week_before")!;
+    const dayOf = drafted.find((r) => r.kind === "day_of")!;
+    expect(await rem.sendReminderNow(actor, dayOf.id, mailer)).toMatchObject({ ok: false, message: expect.stringContaining("hasn't come yet") });
+    // A draft can go: sending it is the approval. When the send fails, it's marked as failed, with the reason.
     expect(await rem.sendReminderNow(actor, week.id, mailer)).toMatchObject({ ok: false, message: expect.stringContaining("segments at a time") });
     expect(await rem.getReminder(week.id)).toMatchObject({ status: "failed", error: expect.stringContaining("segments at a time") });
     failWith = null;
@@ -1028,6 +1029,62 @@ describe.skipIf(!local)("import against Postgres", () => {
     expect(sent[0]).toMatchObject({ replyTo: "admin@example.com", subject: week.subject });
     expect(await rem.getReminder(week.id)).toMatchObject({ status: "sent", error: null });
     expect(await rem.sendReminderNow(actor, week.id, mailer)).toMatchObject({ ok: false, message: expect.stringContaining("already gone out") });
+  });
+
+  it("offers re-approval after a save, and sending now after the 9 am run, until the meeting starts", async () => {
+    const att = await import("@/lib/attendance/mutations");
+    const rem = await import("@/lib/reminders/service");
+    process.env.EMAIL_FROM = "Roundtable Tools <no-reply@example.org>";
+    const sent: Record<string, string>[] = [];
+    const mailer = {
+      unsubscribedEmails: async () => [],
+      clearSegments: async () => 0,
+      createSegment: async () => "seg-late",
+      sendBroadcast: async (opts: Record<string, string>) => (sent.push(opts), "bc-late"),
+      sendTest: async () => {},
+    };
+    // Feb 1 is a Monday in standard time: 9 am in New York is 14:00 UTC, 7 pm is 00:00 UTC the next day.
+    const tonight = async (date: string) => {
+      const made = await att.createMeeting(actor, { date, startTime: "19:00", endTime: "20:30", title: "", format: "in_person", status: "held", notes: "", place: "", joinUrl: "" });
+      await rem.draftUsual(actor, made.id!, "https://rt.example.org");
+      // Send it to the unit leaders, who have email, rather than RSVPs nobody gave.
+      const r = (await rem.remindersFor(made.id!)).find((x) => x.kind === "day_of")!;
+      await db.update(schema.reminder).set({ audience: "unit-leaders", previewText: null }).where(eq(schema.reminder.id, r.id));
+      return (await rem.getReminder(r.id))!;
+    };
+    try {
+      vi.setSystemTime(new Date("2027-02-01T13:55:00Z")); // 8:55 am
+      const r = await tonight("2027-02-01");
+      expect(await rem.approveReminder(actor, r.id)).toMatchObject({ ok: true });
+      // Saving a change takes the approval away, and says so.
+      expect(await rem.saveReminder(actor, r.id, { audience: r.audience, subject: `${r.subject}!`, body: r.body })).toMatchObject({ ok: true, unapproved: true });
+      vi.setSystemTime(new Date("2027-02-01T14:00:30Z")); // 9:00:30 am
+      expect(await rem.approveReminder(actor, r.id)).toMatchObject({ ok: false, message: expect.stringContaining("send it now") });
+      expect(await rem.sendNowTo((await rem.getReminder(r.id))!)).toMatch(/people|person/);
+      expect(await rem.sendReminderNow(actor, r.id, mailer)).toMatchObject({ ok: true });
+      expect(await rem.getReminder(r.id)).toMatchObject({ status: "sent", approvedByName: "Test" });
+      expect(sent).toHaveLength(1);
+
+      // Approved and sent early: the 9 am run doesn't send it again.
+      vi.setSystemTime(new Date("2027-02-02T13:30:00Z")); // 8:30 am
+      const early = await tonight("2027-02-02");
+      expect(await rem.approveReminder(actor, early.id)).toMatchObject({ ok: true });
+      expect(await rem.sendReminderNow(actor, early.id, mailer)).toMatchObject({ ok: true });
+      vi.setSystemTime(new Date("2027-02-02T14:00:00Z"));
+      await rem.sendDueReminders(new Date(), mailer);
+      expect(sent.filter((x) => x.subject === early.subject)).toHaveLength(1);
+      const before = sent.length;
+
+      // Once the meeting starts, it's too late.
+      vi.setSystemTime(new Date("2027-02-05T00:00:00Z")); // Feb 4, 7:00 pm
+      const started = await tonight("2027-02-04");
+      expect(rem.sendNowBlockFor(started)).toContain("has started");
+      expect(await rem.sendNowTo(started)).toBeNull();
+      expect(await rem.sendReminderNow(actor, started.id, mailer)).toMatchObject({ ok: false, message: expect.stringContaining("has started") });
+      expect(sent).toHaveLength(before);
+    } finally {
+      vi.setSystemTime(new Date("2027-02-01T17:00:00Z"));
+    }
   });
 
   it("counts every check-in the same way, and a unit added later counts this scouting year only", async () => {

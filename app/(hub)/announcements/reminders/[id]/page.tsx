@@ -12,7 +12,7 @@ import { hasRole } from "@/lib/auth/roles";
 import { requireUser } from "@/lib/auth/session";
 import { senderAddress } from "@/lib/email/sender";
 import { KIND_LABELS } from "@/lib/reminders/rules";
-import { getReminder, timingFor } from "@/lib/reminders/service";
+import { getReminder, sendNowTo, timingFor } from "@/lib/reminders/service";
 import { Compose } from "../../compose";
 import { CronWarning } from "../cron-warning";
 
@@ -63,6 +63,7 @@ async function ReminderView({ params }: { params: PageProps<"/announcements/remi
           approvedByName: r.approvedByName,
           error: r.error,
           timing: timingFor(r),
+          sendNowTo: r.status === "sent" ? null : await sendNowTo(r),
         }}
       />
     </>

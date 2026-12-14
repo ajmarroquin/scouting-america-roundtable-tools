@@ -70,6 +70,23 @@ export function reminderTiming(
   };
 }
 
+/**
+ * Why a reminder can't be sent by hand right now, or null if it can. An admin
+ * can send one now from its day until the meeting starts, whether or not it's
+ * approved: sending it is the approval.
+ */
+export function sendNowBlock(
+  kind: ReminderKind,
+  m: { date: string; status: string },
+  today: string,
+  started: boolean,
+): string | null {
+  if (m.status !== "held") return "The meeting isn't on, so there's nothing to remind people about.";
+  if (m.date < today || started) return "The meeting has started, so it's too late to send a reminder.";
+  if (sendDay(m.date, kind) > today) return "Its day hasn't come yet. Approve it and it goes at 9 am on its day.";
+  return null;
+}
+
 export type ReminderMeeting = {
   id: string;
   date: string;
